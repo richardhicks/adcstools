@@ -6,6 +6,14 @@
 
 PowerShell module for performing administrative tasks on Microsoft Active Directory Certificate Services (AD CS) servers.
 
+## What's New in 3.2
+
+Version 3.2 adds a new function for monitoring Microsoft Online Responders (OCSP) and text file logging for the functions most likely to run unattended:
+
+- **OCSP responder testing** – The new `Test-OcspResponder` function confirms that Online Responders are configured correctly and return valid, correctly signed responses. For each revocation configuration, it reads the configuration status, CA certificate, and signing certificate using the OCSPAdmin interface, then sends a live OCSP request and validates the response: the response status, that it answers the request, that the signature is valid, that the signer is the CA or a delegated responder certificate issued by the CA with the OCSP Signing EKU, and that the response is not stale. RSA (PKCS #1 v1.5 and PSS), ECDSA, and ML-DSA signatures are supported, with ML-DSA verification on PowerShell 7.6 or later. Responders are specified by name or piped in, including from `Get-ADComputer`, and the `-CACertificate` parameter allows the HTTP test to run without the Online Responder management tools. The `-Uri` parameter tests any OCSP responder by URL, including public responders and load-balanced names; without `-CACertificate`, it runs a reachability test only. Responder signing certificates, which are short-lived and renewed automatically, are flagged only when less than 20% of their validity period remains.
+- **Run logs for backups and CRL timestamp updates** – `Backup-CertificateServicesDatabase` and `Update-CrlDateTimeStamp` now write a timestamped log file for every run to `C:\ProgramData\RMHCI\PowerShell` (change it with `-LogPath`). Each log records who ran the function and with which parameters, every step taken, any warnings, and the error that stopped a failed run, whether or not `-Verbose` is used. Passwords and other secure values are never written to the log. Runs with `-WhatIf` are logged too. Log files older than 30 days are deleted automatically (change it with `-LogRetentionDays`, or specify `0` to keep all logs). If the log cannot be written, the function displays a warning and carries on.
+- **Scheduled backups in one command** – `Backup-CertificateServicesDatabase` adds a `-RegisterScheduledTask` parameter that registers a daily scheduled task running as SYSTEM, using the backup parameters supplied with the command (`-RemotePath`, `-RetentionCount`, and so on). Set the run time with `-At` and the task name with `-TaskName`. A failed backup is recorded as the task's last run result. Backups that include private keys still need a task you create yourself, because a password cannot be stored in the scheduled task.
+
 ## What's New in 3.1
 
 Version 3.1 adds a new function for organizations that publish CRLs to multiple file shares or serve them from load-balanced web servers:
@@ -59,15 +67,18 @@ Import-Module -Name ADCSTools
 | [Move-CertificateServicesDatabase](#move-certificateservicesdatabase) | Move the CA server database and log files to another folder or volume |
 | [Remove-ExpiredCertificate](#remove-expiredcertificate) | Delete expired certificates from the CA server database |
 | [Revoke-ValidIssuedCertificate](#revoke-validissuedcertificate) | Revoke all valid issued certificates on a CA server |
+| [Test-OcspResponder](#test-ocspresponder) | Test Online Responders (OCSP) for valid, correctly signed responses |
 | [Update-CrlDateTimeStamp](#update-crldatetimestamp) | Set the timestamp of published CRL files to the CRL ThisUpdate value |
 
-The module also includes private helper functions (`Test-IsElevated` and `Test-CaPermission`) used internally to validate elevation and CA permissions. These are not exported.
+The module also includes private helper functions used internally: `Test-IsElevated` and `Test-CaPermission` validate elevation and CA permissions, and `Start-AdcsToolsLog` and `Write-AdcsToolsLog` write the run logs. These are not exported.
 
 ## Usage
 
 ### Backup-CertificateServicesDatabase
 
-Back up the CA server database and additional configuration information, including registry entries, CAPolicy.inf, CSP settings, published templates, database locations, machine SID, and CA certificate thumbprint. Backups are staged and verified before the previous backup is replaced, and remote archives are timestamped with automatic retention pruning. Suitable for scheduled (non-interactive) use. Returns a summary object describing the completed backup. Supports `-WhatIf`.
+Back up the CA server database and additional configuration information, including registry entries, CAPolicy.inf, CSP settings, published templates, database locations, machine SID, and CA certificate thumbprint. Backups are staged and verified before the previous backup is replaced, and remote archives are timestamped with automatic retention pruning. Suitable for scheduled (non-interactive) use, and `-RegisterScheduledTask` registers a daily backup task for you. Returns a summary object describing the completed backup. Supports `-WhatIf`.
+
+Each run writes a log file named `Backup-CertificateServicesDatabase-<yyyyMMdd-HHmmss>.log` to the log folder. The timestamp matches the archive name, so each log can be matched to its archive. The log records each backup step, the database file verified, the CA certificate thumbprint, the archives created and deleted, and the error if the backup fails. The private key password is never logged, and the log is written outside the backup folder, so it is not included in the archive.
 
 > **Note:** Requires elevated (administrator) privileges.
 
@@ -80,6 +91,13 @@ Back up the CA server database and additional configuration information, includi
 | `-IncludePrivateKey` | Switch | No | Include private keys in the backup |
 | `-Password` | SecureString | No | Password to protect exported private keys. Required for non-interactive (scheduled) use with `-IncludePrivateKey` |
 | `-RetentionCount` | Int | No | Number of archive files to retain in the remote path. Default: 14 |
+| `-LogPath` | String | No | Folder for the log file. Created if it does not exist. Default: `C:\ProgramData\RMHCI\PowerShell` |
+| `-LogRetentionDays` | Int | No | Days to keep log files from earlier runs. `0` keeps all log files. Default: `30` |
+| `-RegisterScheduledTask` | Switch | No | Register a scheduled task running as SYSTEM that runs the backup daily with the backup parameters supplied, instead of backing up now. Cannot be used with `-IncludePrivateKey` or `-Password` |
+| `-At` | DateTime | No | Time of day the scheduled backup runs. Used with `-RegisterScheduledTask`. Default: `2:35 AM` |
+| `-TaskName` | String | No | Name of the scheduled task. An existing task with the same name is replaced. Used with `-RegisterScheduledTask`. Default: `Backup-CertificateServicesDatabase` |
+
+> **Note:** The scheduled task runs as SYSTEM, so it reaches `-RemotePath` using the CA server's computer account (for example, `CA1$`). Grant that account Modify permission on both the share and the folder. Run `-RegisterScheduledTask` again after the module is updated or moved.
 
 #### Examples
 
@@ -95,6 +113,12 @@ Backup-CertificateServicesDatabase -IncludePrivateKey -Password (Import-CliXml -
 
 # Back up the CA database locally and copy a compressed archive to a remote file server
 Backup-CertificateServicesDatabase -LocalPath 'C:\Temp\CaBackup' -RemotePath '\\fs1.corp.example.net\pki\backup\'
+
+# Write the log file to a different folder and keep logs for 90 days
+Backup-CertificateServicesDatabase -RemotePath '\\fs1.corp.example.net\pki\backup\' -LogPath 'D:\Logs\PKI' -LogRetentionDays 90
+
+# Register a scheduled task that backs up to a remote file server every day at 2:35 AM
+Backup-CertificateServicesDatabase -RemotePath '\\fs1.corp.example.net\pki\backup\' -RegisterScheduledTask
 ```
 
 ---
@@ -307,11 +331,64 @@ Revoke-ValidIssuedCertificate -Reason CACompromise -IssueCrl
 Revoke-ValidIssuedCertificate -WhatIf
 ```
 
+### Test-OcspResponder
+
+Test one or more Microsoft Online Responders (OCSP) to ensure they return valid, correctly signed responses. Responders are specified by name or piped in, including computer objects from `Get-ADComputer`, or by URL with `-Uri`. Two checks run against each responder:
+
+- **Configuration check** – Reads each revocation configuration using the OCSPAdmin COM interface and reports the configuration status, the CA certificate, and the configured signing certificate. Configuration errors and expired or expiring certificates are flagged.
+- **HTTP test** – Sends an OCSP request for the responder's own signing certificate (or a random or specified serial number) and validates the response: the response status, that it answers the request, that the signature is valid, that the signer is authorized (the CA itself, or a certificate issued by the CA with the OCSP Signing EKU), and that the response is not stale.
+
+Any OCSP responder, including public responders that are not Microsoft Online Responders, can be tested with `-Uri`. The configuration check is skipped. Specify `-CACertificate` to run the full HTTP test. Without it, a valid request cannot be built, so the function sends a request for an unknown CA, confirms the responder returns a well-formed OCSP response, and reports a warning. A URL passed to `-ComputerName` is treated the same way, and an HTTPS URL produces a warning because OCSP is normally served over HTTP.
+
+RSA (PKCS #1 v1.5 and PSS), ECDSA, and ML-DSA signatures are supported. One result object is returned per responder per CA, with a `Result` of `Pass`, `Warning`, or `Fail` and a `Reason` explaining any problems. The `SignerCertificate` property contains the certificate that signed the response.
+
+> **Note:** The configuration check requires the Online Responder management tools (`RSAT-Online-Responder` on Windows Server, or the `Rsat.CertificateServices.Tools` capability on Windows clients) and administrative rights on the responder. Use `-CACertificate` to run the HTTP test without them. Verifying ML-DSA signatures requires PowerShell 7.6 or later on a version of Windows that supports ML-DSA; on other hosts the signature check is reported as a warning.
+
+#### Parameters
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `-ComputerName` | String[] | Yes* | The DNS host name of one or more Online Responders. Accepts pipeline input. Aliases: `DnsHostName`, `Name` |
+| `-Uri` | String[] | Yes* | The full URL of one or more OCSP responders. Skips the configuration check. Cannot be used with `-Path`, `-SkipConfigurationCheck`, or `-SkipHttpTest` |
+| `-CACertificate` | Object[] | No | CA certificates (X509Certificate2 objects or file paths) to test against each responder instead of the responder's configured CAs. Required with `-Uri` for a full test |
+| `-SerialNumber` | String | No | Hexadecimal serial number of a certificate to query. The answer is reported for information only. Some responders, such as Cloudflare's, return `internalError` for random serial numbers; this is reported as a warning, and `-SerialNumber` is needed for a full test |
+| `-Path` | String | No | The web path of the OCSP endpoint when `-ComputerName` is used. Default: `/ocsp` |
+| `-TimeoutSeconds` | Int | No | HTTP timeout in seconds. Default: `15` |
+| `-ExpirationWarningDays` | Int | No | Days before expiration at which CA certificates are reported as a warning. Default: `30`. Responder signing certificates are reported only when less than 20% of their validity period remains |
+| `-SkipConfigurationCheck` | Switch | No | Run only the HTTP test. Requires `-CACertificate` |
+| `-SkipHttpTest` | Switch | No | Run only the configuration check |
+
+\* Specify either `-ComputerName` or `-Uri`.
+
+#### Examples
+
+```powershell
+# Test every revocation configuration on two Online Responders
+Test-OcspResponder -ComputerName ocsp1.corp.example.net, ocsp2.corp.example.net
+
+# Test Online Responders found in Active Directory
+Get-ADComputer -Filter 'Name -like "OCSP*"' | Test-OcspResponder
+
+# Run only the HTTP test against a load-balanced name, without the management tools
+Test-OcspResponder -ComputerName ocsp.corp.example.net -CACertificate C:\Certs\IssuingCA.cer -SkipConfigurationCheck
+
+# Test a public OCSP responder by URL for a specific certificate
+Test-OcspResponder -Uri http://ocsp.example.com/ -CACertificate C:\Certs\PublicIssuingCA.cer -SerialNumber 0A1B2C3D4E5F
+
+# Confirm an OCSP responder is reachable (no CA certificate, so the signature and status are not tested)
+Test-OcspResponder -Uri http://ocsp.example.com/
+
+# Show every property of any result that is not Pass
+Test-OcspResponder -ComputerName ocsp1.corp.example.net | Where-Object Result -ne 'Pass' | Format-List *
+```
+
 ### Update-CrlDateTimeStamp
 
 Set the file system timestamp of published certificate revocation list (CRL) files to the `ThisUpdate` value embedded in the CRL. When a CA publishes CRL files to multiple file shares, or when several load-balanced web servers serve the same CRL, the last write time of each copy differs slightly. IIS derives the `ETag` and `Last-Modified` HTTP headers from the file's last write time, so identical CRLs return different ETags. Setting every copy to the signed `ThisUpdate` value makes the timestamps identical regardless of which server wrote the file. The operation is idempotent and safe to run repeatedly. Supports `-WhatIf`.
 
 When `-Path` is omitted, publication folders are discovered from the `CRLPublicationURLs` registry value of the active CA. Only file system entries flagged for base or delta CRL publication are used. Each run writes a summary event to the Application event log using the source `Update-CrlDateTimeStamp`: event ID 1000 (Information) on success, 1001 (Warning) when a location was inaccessible or a file could not be updated, and 1002 (Error) when the run fails.
+
+Each run also writes a more detailed log file named `Update-CrlDateTimeStamp-<yyyyMMdd-HHmmss>.log` to the log folder. The log records the locations and files processed, the old and new timestamp of each file updated, retries, warnings, and the run summary. Registering the scheduled task is not logged.
 
 > **Note:** The scheduled task is triggered by security event ID 4872, which is only logged when success auditing is enabled for the Certification Services subcategory (`auditpol /set /subcategory:"Certification Services" /success:enable`) and the CA audit filter includes CRL publishing (`certutil -setreg CA\AuditFilter 127` followed by a restart of the CertSvc service). The task imports the module from its installation path at registration time, so run `-RegisterScheduledTask` again after the module is updated or moved. Install the module in the `AllUsers` scope so the task, which runs as SYSTEM, can load it.
 
@@ -323,6 +400,8 @@ When `-Path` is omitted, publication folders are discovered from the `CRLPublica
 | `-DelaySeconds` | Int | No | Seconds to wait before processing files, allowing the CA to finish writing when triggered by an event. Default: `0` |
 | `-RetryCount` | Int | No | Number of times to retry a file that is locked or in use. Default: `3` |
 | `-RetryDelaySeconds` | Int | No | Seconds to wait between retries. Default: `5` |
+| `-LogPath` | String | No | Folder for the log file. Created if it does not exist. Default: `C:\ProgramData\RMHCI\PowerShell` |
+| `-LogRetentionDays` | Int | No | Days to keep log files from earlier runs. `0` keeps all log files. Default: `30` |
 | `-RegisterScheduledTask` | Switch | No | Register a scheduled task running as SYSTEM that runs the function on security event ID 4872 and once daily. Also registers the event log source |
 | `-TaskName` | String | No | Name of the scheduled task to register. Default: `Update-CrlDateTimeStamp` |
 
@@ -337,6 +416,9 @@ Update-CrlDateTimeStamp -Path '\\fs1.corp.example.net\pki\', '\\fs2.corp.example
 
 # Report which files would be updated without making changes
 Update-CrlDateTimeStamp -WhatIf
+
+# Write the log file to a different folder and keep logs for 90 days
+Update-CrlDateTimeStamp -LogPath 'D:\Logs\PKI' -LogRetentionDays 90
 
 # Register a scheduled task that runs whenever the CA publishes a CRL
 Update-CrlDateTimeStamp -RegisterScheduledTask
@@ -363,4 +445,4 @@ This project is licensed under the [MIT License](https://github.com/richardhicks
 
 ## Copyright
 
-&copy; 2024-2026 Richard M. Hicks Consulting, Inc.
+&copy; 2024-2026 Richard M. Hicks Consulting, Inc. All rights reserved.

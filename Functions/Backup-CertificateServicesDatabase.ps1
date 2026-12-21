@@ -18,6 +18,21 @@
 .PARAMETER RetentionCount
     The number of archive files to retain in the remote path. Older archives beyond this count are deleted. The default value is 14.
 
+.PARAMETER LogPath
+    The folder the text log file is written to. The folder is created if it does not exist. The default value is $env:ProgramData\RMHCI\PowerShell.
+
+.PARAMETER LogRetentionDays
+    The number of days to keep log files written by this function. Older log files in the LogPath folder are deleted at the start of each run. Specify 0 to keep all log files. The default value is 30.
+
+.PARAMETER RegisterScheduledTask
+    Registers a scheduled task on the local CA server that runs this function daily as SYSTEM instead of performing a backup now. The LocalPath, RemotePath, RetentionCount, LogPath, and LogRetentionDays values supplied with this command are passed to the scheduled backup; parameters that are not supplied use their default values when the task runs. Relative paths are converted to full paths. The task imports the ADCSTools module from its current installation path, so run this command again after the module is updated or moved. This parameter cannot be used with the IncludePrivateKey or Password parameters, because a password cannot be stored in the scheduled task.
+
+.PARAMETER At
+    The time of day the scheduled backup runs. Used with the RegisterScheduledTask parameter. The default value is 2:35 AM.
+
+.PARAMETER TaskName
+    The name of the scheduled task to register. Used with the RegisterScheduledTask parameter. An existing task with the same name is replaced. The default value is Backup-CertificateServicesDatabase.
+
 .EXAMPLE
     Backup-CertificateServicesDatabase
 
@@ -38,12 +53,31 @@
 
     Running this PowerShell command will back up the local certificate services database and configuration files to C:\Temp\CaBackup and copy a compressed, timestamped archive (.zip file) to a remote file server.
 
+.EXAMPLE
+    Backup-CertificateServicesDatabase -RemotePath '\\fs1.corp.example.net\pki\backup\' -LogPath 'D:\Logs\PKI' -LogRetentionDays 90
+
+    Running this PowerShell command performs a backup, writes the log file to D:\Logs\PKI, and deletes log files from earlier runs that are older than 90 days.
+
+.EXAMPLE
+    Backup-CertificateServicesDatabase -RemotePath '\\fs1.corp.example.net\pki\backup\' -RegisterScheduledTask
+
+    Running this PowerShell command registers a scheduled task running as SYSTEM that imports the ADCSTools module and backs up the CA to the remote file server every day at 2:35 AM. No backup is performed when the task is registered.
+
+.EXAMPLE
+    Backup-CertificateServicesDatabase -RemotePath '\\fs1.corp.example.net\pki\backup\' -RetentionCount 30 -RegisterScheduledTask -At '11:00 PM' -TaskName 'Backup CA Database'
+
+    Running this PowerShell command registers (or replaces) a scheduled task named "Backup CA Database" that runs the backup every day at 11:00 PM and keeps 30 archives in the remote path.
+
 .DESCRIPTION
     Use this PowerShell script to perform regular certificate services database and configuration backup. Can be scheduled with a scheduled PowerShell job or scheduled task and performed on a regular schedule. When scheduling backups that include private keys, supply the Password parameter so no interactive prompt is required.
 
     The database backup is written to a staging folder and verified before the previous backup is replaced, so a failed backup never destroys the last known good backup. All critical failures throw terminating errors so scheduled tasks and monitoring can detect them.
 
-    This function depends on the private ADCSTools module functions Test-IsElevated and Get-Sid and is not intended to run standalone outside the module.
+    Each run writes a text log file named Backup-CertificateServicesDatabase-<yyyyMMdd-HHmmss>.log to the folder specified by the LogPath parameter. The log records each backup step, warnings, the error that stopped a failed backup, and the archives created and deleted, whether or not the Verbose parameter is specified. The password is never written to the log. Runs with the WhatIf parameter are logged as well, but expired log files are not deleted. If the log folder or file cannot be written, a warning is displayed and the backup continues without a log file. The log is written outside the backup folder, so it is not included in the archive.
+
+    Use the RegisterScheduledTask parameter to schedule a daily backup. The task runs as SYSTEM, so it accesses the remote path using the CA server's computer account (for example, CA1$). Grant that account Modify permission on both the share and the folder. A failed backup ends the task with exit code 1, which Task Scheduler records as the last run result. Registering the scheduled task is not logged.
+
+    This function depends on the private ADCSTools module functions Test-IsElevated, Get-Sid, Start-AdcsToolsLog, and Write-AdcsToolsLog and is not intended to run standalone outside the module.
 
     Ensure the remote path is a share restricted to CA administrators and backup operators. Archives may contain exported private keys (password protected) and should be treated as sensitive material.
 
@@ -51,7 +85,7 @@
     None. This function does not accept pipeline input.
 
 .OUTPUTS
-    PSCustomObject. Returns an object describing the completed backup (computer name, backup path, archive path, CA certificate thumbprint, and timestamp).
+    PSCustomObject. Returns an object describing the completed backup (computer name, backup path, archive path, CA certificate thumbprint, and timestamp). Nothing is returned when the RegisterScheduledTask parameter is specified.
 
 .LINK
     https://github.com/richardhicks/adcstools/blob/main/Functions/Backup-CertificateServicesDatabase.ps1
@@ -60,9 +94,9 @@
     https://www.richardhicks.com/
 
 .NOTES
-    Version:        3.0
+    Version:        3.2
     Creation Date:  January 20, 2020
-    Last Updated:   July 26, 2026
+    Last Updated:   December 21, 2026
     Author:         Richard Hicks
     Organization:   Richard M. Hicks Consulting, Inc.
     Contact:        rich@richardhicks.com
@@ -72,7 +106,7 @@
 
 Function Backup-CertificateServicesDatabase {
 
-    [CmdletBinding(SupportsShouldProcess)]
+    [CmdletBinding(SupportsShouldProcess, DefaultParameterSetName = 'Backup')]
     [OutputType([PSCustomObject])]
 
     Param (
@@ -84,7 +118,18 @@ Function Backup-CertificateServicesDatabase {
         [switch]$IncludePrivateKey,
         [securestring]$Password,
         [ValidateRange(1, 365)]
-        [int]$RetentionCount = 14
+        [int]$RetentionCount = 14,
+        [ValidateNotNullOrEmpty()]
+        [string]$LogPath = (Join-Path -Path $env:ProgramData -ChildPath 'RMHCI\PowerShell'),
+        [ValidateRange(0, 3650)]
+        [int]$LogRetentionDays = 30,
+        [Parameter(ParameterSetName = 'Register', Mandatory)]
+        [switch]$RegisterScheduledTask,
+        [Parameter(ParameterSetName = 'Register')]
+        [datetime]$At = '2:35 AM',
+        [Parameter(ParameterSetName = 'Register')]
+        [ValidateNotNullOrEmpty()]
+        [string]$TaskName = 'Backup-CertificateServicesDatabase'
 
     )
 
@@ -95,28 +140,445 @@ Function Backup-CertificateServicesDatabase {
 
     }
 
+    #Region Register scheduled task
+    If ($PSCmdlet.ParameterSetName -eq 'Register') {
+
+        # A SecureString password cannot be stored in the scheduled task command line
+        If ($IncludePrivateKey -or $PSBoundParameters.ContainsKey('Password')) {
+
+            Throw 'The IncludePrivateKey and Password parameters cannot be used with RegisterScheduledTask because a password cannot be stored in the scheduled task.'
+
+        }
+
+        # The task starts a new PowerShell session on every run, so the module must be loaded before the function is called
+        $Module = $ExecutionContext.SessionState.Module
+
+        If ($null -eq $Module) {
+
+            Throw 'RegisterScheduledTask requires this function to be loaded from the ADCSTools module. Import the module and try again.'
+
+        }
+
+        $ManifestPath = Join-Path -Path $Module.ModuleBase -ChildPath "$($Module.Name).psd1"
+        $LoadPath = If (Test-Path -Path $ManifestPath) { $ManifestPath } Else { $Module.Path }
+
+        # Pass the backup parameters supplied with this command to the scheduled backup. Values are single quoted, so paths with spaces or a trailing backslash are passed intact
+        $BackupArguments = ForEach ($Name in 'LocalPath', 'RemotePath', 'RetentionCount', 'LogPath', 'LogRetentionDays') {
+
+            If ($PSBoundParameters.ContainsKey($Name)) {
+
+                $Value = $PSBoundParameters[$Name]
+
+                If ($Value -is [string]) {
+
+                    # Convert relative paths to full paths, since the task does not run in the current folder
+                    $Value = $PSCmdlet.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Value)
+                    "-$Name '$($Value.Replace("'", "''"))'"
+
+                }
+
+                Else {
+
+                    "-$Name $Value"
+
+                }
+
+            }
+
+        }
+
+        $Command = "Import-Module -Name '$($LoadPath.Replace("'", "''"))'; Backup-CertificateServicesDatabase $($BackupArguments -join ' ')".TrimEnd()
+        $PowerShellPath = Join-Path -Path $env:SystemRoot -ChildPath 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $Action = New-ScheduledTaskAction -Execute $PowerShellPath -Argument "-NoProfile -NonInteractive -NoLogo -ExecutionPolicy Bypass -Command `"$Command`""
+        $Trigger = New-ScheduledTaskTrigger -Daily -At $At
+        $Principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+        $Settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 4) -StartWhenAvailable
+
+        Write-Verbose "Scheduled task command: $Command"
+
+        If ($PSCmdlet.ShouldProcess($TaskName, "Register scheduled task to run daily at $($At.ToShortTimeString())")) {
+
+            Try {
+
+                Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Description 'Backs up the certificate services database and configuration using Backup-CertificateServicesDatabase from the ADCSTools module.' -Force -ErrorAction Stop | Out-Null
+
+            }
+
+            Catch {
+
+                Throw "Unable to register scheduled task '$TaskName'. $($_.Exception.Message)"
+
+            }
+
+            Write-Verbose "Registered scheduled task '$TaskName' loading '$LoadPath'."
+
+        }
+
+        Return
+
+    }
+    #EndRegion
+
     # Variables
     $Hostname = $env:computername
     $Timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     $BackupDBPath = Join-Path -Path $LocalPath -ChildPath 'Database'
     $StagingPath = Join-Path -Path $LocalPath -ChildPath 'Database_staging'
 
+    # Start the log file and delete expired log files. A failure here never aborts the run
+    $Log = Start-AdcsToolsLog -Name 'Backup-CertificateServicesDatabase' -Path $LogPath -RetentionDays $LogRetentionDays -BoundParameters $PSBoundParameters -Timestamp $Timestamp
+
     # Confirm the overall operation (supports -WhatIf/-Confirm)
     If (-Not $PSCmdlet.ShouldProcess($Hostname, 'Back up certificate services database and configuration')) {
 
+        Write-AdcsToolsLog -Log $Log -Message 'Backup not performed (WhatIf or not confirmed).'
         Return
 
     }
 
-    # Validate password when including private keys
-    If ($IncludePrivateKey) {
+    Try {
 
-        If ($PSBoundParameters.ContainsKey('Password')) {
+        # Validate password when including private keys
+        If ($IncludePrivateKey) {
 
-            # Reject empty passwords supplied via parameter
-            If ($Password.Length -eq 0) {
+            If ($PSBoundParameters.ContainsKey('Password')) {
 
-                Throw 'The password supplied with the Password parameter must not be empty.'
+                # Reject empty passwords supplied via parameter
+                If ($Password.Length -eq 0) {
+
+                    Throw 'The password supplied with the Password parameter must not be empty.'
+
+                }
+
+            }
+
+            Else {
+
+                # A password prompt is not possible in a non-interactive session
+                $NonInteractive = (-Not [Environment]::UserInteractive) -or ([Environment]::GetCommandLineArgs() -match '^-NonI')
+
+                If ($NonInteractive) {
+
+                    Throw 'The Password parameter is required when using IncludePrivateKey in a non-interactive session.'
+
+                }
+
+                # Prompt user for password and validate
+                Do {
+
+                    # Prompt user for password
+                    $Password = Read-Host 'Enter a password to protect the exported private key(s)' -AsSecureString
+                    $Password2 = Read-Host 'Confirm password' -AsSecureString
+
+                    # Reject empty passwords
+                    If ($Password.Length -eq 0) {
+
+                        Write-Warning 'The password must not be empty. Please try again.'
+                        $Match = $false
+                        Continue
+
+                    }
+
+                    # Compare passwords case-sensitively without retaining plaintext copies
+                    $Bstr1 = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Password)
+                    $Bstr2 = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Password2)
+
+                    Try {
+
+                        $Match = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($Bstr1) -ceq [Runtime.InteropServices.Marshal]::PtrToStringBSTR($Bstr2)
+
+                    }
+
+                    Finally {
+
+                        # Zero and free the unmanaged copies of the password
+                        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($Bstr1)
+                        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($Bstr2)
+
+                    }
+
+                    # Check if passwords match
+                    If (-Not $Match) {
+
+                        Write-Warning 'Passwords do not match. Please try again.'
+
+                    }
+
+                }
+
+                # Repeat until passwords match
+                While (-Not $Match)
+
+                Write-AdcsToolsLog -Log $Log -Message 'Private key password entered interactively.'
+
+            }
+
+        }
+
+        # Create the local backup folder and restrict its permissions before any sensitive data is written
+        If (-Not (Test-Path $LocalPath)) {
+
+            Write-AdcsToolsLog -Log $Log -Message "Creating local backup folder $LocalPath..."
+            New-Item -Path $LocalPath -ItemType Directory | Out-Null
+
+        }
+
+        Write-AdcsToolsLog -Log $Log -Message 'Restricting backup folder permissions to SYSTEM and Administrators...'
+        $Acl = Get-Acl -Path $LocalPath
+        $Acl.SetAccessRuleProtection($true, $false)
+
+        ForEach ($Identity in 'NT AUTHORITY\SYSTEM', 'BUILTIN\Administrators') {
+
+            $Acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($Identity, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+
+        }
+
+        Set-Acl -Path $LocalPath -AclObject $Acl
+
+        # Validate the remote path early so a bad target fails before the backup runs
+        If ($RemotePath) {
+
+            # Check for existing archive folder. Create if not found.
+            Write-AdcsToolsLog -Log $Log -Message "Checking for existing archive folder `"$RemotePath`"."
+            If (-Not (Test-Path $RemotePath)) {
+
+                Try {
+
+                    Write-AdcsToolsLog -Log $Log -Message 'Archive path not found. Creating folder...'
+                    New-Item -Path $RemotePath -ItemType Directory -ErrorAction Stop | Out-Null
+
+                }
+
+                Catch {
+
+                    Throw "Unable to create remote archive folder `"$RemotePath`". $($_.Exception.Message)"
+
+                }
+
+            }
+
+        }
+
+        # Remove artifacts from previous runs so stale data is never archived
+        Write-AdcsToolsLog -Log $Log -Message 'Removing artifacts from previous backups...'
+        $StaleArtifacts = @('*.reg', '*.p12', 'csp.txt', 'templates.txt', 'dblocation.txt', 'sid.txt', 'cacert.txt', 'CAPolicy.inf')
+
+        ForEach ($Artifact in $StaleArtifacts) {
+
+            Remove-Item -Path (Join-Path -Path $LocalPath -ChildPath $Artifact) -Force -ErrorAction SilentlyContinue
+
+        }
+
+        If (Test-Path $StagingPath) {
+
+            Remove-Item $StagingPath -Recurse -Force
+
+        }
+
+        # Backup the CA database to a staging folder so the previous backup is preserved if this backup fails
+        Write-AdcsToolsLog -Log $Log -Message "Backing up the CA database on $Hostname..."
+
+        Try {
+
+            Backup-CARoleService -Path $StagingPath -DatabaseOnly -ErrorAction Stop
+
+        }
+
+        Catch {
+
+            Throw "CA database backup failed. $($_.Exception.Message)"
+
+        }
+
+        # Verify the staged backup contains the database before replacing the previous backup
+        $StagedDatabase = Join-Path -Path $StagingPath -ChildPath 'DataBase'
+        $StagedDatabaseFiles = @(Get-ChildItem -Path $StagedDatabase -Filter '*.edb' -ErrorAction SilentlyContinue)
+
+        If ($StagedDatabaseFiles.Count -eq 0) {
+
+            Throw "CA database backup completed but no database (.edb) file was found in $StagedDatabase."
+
+        }
+
+        ForEach ($DatabaseFile in $StagedDatabaseFiles) {
+
+            Write-AdcsToolsLog -Log $Log -Message "Verified database file '$($DatabaseFile.Name)' ($([math]::Round($DatabaseFile.Length / 1MB, 1)) MB)."
+
+        }
+
+        # Replace the previous backup with the verified staged backup
+        If (Test-Path $BackupDBPath) {
+
+            Write-AdcsToolsLog -Log $Log -Message 'Deleting previous backup...'
+            Remove-Item $BackupDBPath -Recurse -Force
+
+        }
+
+        Move-Item -Path $StagedDatabase -Destination $BackupDBPath
+        Remove-Item $StagingPath -Recurse -Force
+        Write-AdcsToolsLog -Log $Log -Message "CA database backup saved to $BackupDBPath."
+
+        # Backup CA certificate(s) and private key(s)
+        If ($IncludePrivateKey) {
+
+            Write-AdcsToolsLog -Log $Log -Message 'Backing up CA certificate(s) and private key(s)...'
+
+            Try {
+
+                Backup-CARoleService -Path $LocalPath -Password $Password -KeyOnly -Force -ErrorAction Stop
+
+            }
+
+            Catch {
+
+                Throw "CA private key backup failed. $($_.Exception.Message)"
+
+            }
+
+        }
+
+        # Export CA configuration registry entries
+        Write-AdcsToolsLog -Log $Log -Message 'Exporting CA registry entries...'
+        $RegFile = Join-Path -Path $LocalPath -ChildPath "$Hostname.reg"
+        reg.exe export 'HKLM\System\CurrentControlSet\Services\CertSvc\Configuration' $RegFile /y | Out-Null
+
+        If ($LASTEXITCODE -ne 0) {
+
+            Throw "CA registry export failed with exit code $LASTEXITCODE."
+
+        }
+
+        # Copy CAPolicy.inf
+        If (Test-Path "$env:systemroot\CAPolicy.inf") {
+
+            Write-AdcsToolsLog -Log $Log -Message 'Backing up CAPolicy.inf...'
+            Copy-Item "$env:systemroot\CAPolicy.inf" $LocalPath
+
+        }
+
+        Else {
+
+            Write-AdcsToolsLog -Log $Log -Message "CAPolicy.inf not found in $env:systemroot. Skipping."
+
+        }
+
+        # Record existing CSP algorithm and key length
+        Write-AdcsToolsLog -Log $Log -Message 'Recording existing CSP algorithm and key length...'
+        certutil.exe -getreg 'CA\CSP\*' | Out-File -FilePath (Join-Path -Path $LocalPath -ChildPath 'csp.txt') -Encoding utf8
+
+        If ($LASTEXITCODE -ne 0) {
+
+            Write-AdcsToolsLog -Log $Log -Level WARNING -Message "certutil.exe -getreg returned exit code $LASTEXITCODE. CSP information may be incomplete."
+
+        }
+
+        # Record published templates
+        Write-AdcsToolsLog -Log $Log -Message 'Recording published templates...'
+        certutil.exe -catemplates | Out-File -FilePath (Join-Path -Path $LocalPath -ChildPath 'templates.txt') -Encoding utf8
+
+        If ($LASTEXITCODE -ne 0) {
+
+            Write-AdcsToolsLog -Log $Log -Level WARNING -Message "certutil.exe -catemplates returned exit code $LASTEXITCODE. Template information may be incomplete."
+
+        }
+
+        # Record CA database and log file locations
+        Write-AdcsToolsLog -Log $Log -Message 'Recording CA database and log file locations...'
+        $CertSvcConfigPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\CertSvc\Configuration'
+        $DbLocationFile = Join-Path -Path $LocalPath -ChildPath 'dblocation.txt'
+        $DbNames = @('DBDirectory', 'DBLogDirectory', 'DBSystemDirectory', 'DBTempDirectory')
+
+        $DbOutput = ForEach ($Name in $DbNames) {
+
+            $Value = (Get-ItemProperty -Path $CertSvcConfigPath -Name $Name -ErrorAction SilentlyContinue).$Name
+            "$Name = $Value"
+
+        }
+
+        $DbOutput | Out-File -FilePath $DbLocationFile -Encoding utf8
+
+        # Record machine SID if domain-joined (useful for server migrations)
+        If ((Get-CimInstance -ClassName Win32_ComputerSystem).PartOfDomain) {
+
+            Write-AdcsToolsLog -Log $Log -Message 'Recording machine SID...'
+
+            Try {
+
+                Get-Sid -SidType Machine -ErrorAction Stop | Out-File -FilePath (Join-Path -Path $LocalPath -ChildPath 'sid.txt') -Encoding utf8
+
+            }
+
+            Catch {
+
+                Write-AdcsToolsLog -Log $Log -Level WARNING -Message "Unable to record machine SID. $($_.Exception.Message)"
+
+            }
+
+        }
+
+        # Extract CA name
+        $Subject = (Get-ItemProperty -Path $CertSvcConfigPath).Active
+        Write-AdcsToolsLog -Log $Log -Message "Active CA is '$Subject'."
+
+        # Search local computer certificate store for newest CA signing certificate
+        $Escaped = [regex]::Escape($Subject)
+        $CaCert = Get-ChildItem -Path Cert:\LocalMachine\My | Where-Object { $_.Subject -match "CN=$Escaped(,|$)" -and $_.HasPrivateKey } | Sort-Object -Property NotBefore -Descending | Select-Object -First 1
+
+        # Record current CA signing certificate thumbprint (useful for server migrations)
+        If ($null -eq $CaCert) {
+
+            Write-AdcsToolsLog -Log $Log -Level WARNING -Message "No certificate matching CA name `"$Subject`" was found in the local machine store. The CA certificate thumbprint was not recorded."
+
+        }
+
+        Else {
+
+            $CaCert.Thumbprint | Out-File -FilePath (Join-Path -Path $LocalPath -ChildPath 'cacert.txt') -Encoding utf8
+            Write-AdcsToolsLog -Log $Log -Message "Recorded CA certificate thumbprint $($CaCert.Thumbprint)."
+
+        }
+
+        # Create archive file in remote location
+        $ArchivePath = $null
+
+        If ($RemotePath) {
+
+            # Use a timestamped archive name so a failed run never overwrites the last known good archive
+            $ArchivePath = Join-Path -Path $RemotePath -ChildPath "cabackup_${Hostname}_$Timestamp.zip"
+
+            Write-AdcsToolsLog -Log $Log -Message "Creating archive file $ArchivePath..."
+
+            Try {
+
+                # Use ZipFile directly to avoid the Compress-Archive file size limitation in Windows PowerShell 5.1
+                Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+
+                If (Test-Path $ArchivePath) {
+
+                    Remove-Item $ArchivePath -Force
+
+                }
+
+                [System.IO.Compression.ZipFile]::CreateFromDirectory($LocalPath, $ArchivePath, [System.IO.Compression.CompressionLevel]::Optimal, $true)
+
+            }
+
+            Catch {
+
+                Throw "Unable to create archive file $ArchivePath. $($_.Exception.Message)"
+
+            }
+
+            Write-AdcsToolsLog -Log $Log -Message "Archive file created ($([math]::Round((Get-Item -Path $ArchivePath).Length / 1MB, 1)) MB)."
+
+            # Remove archives beyond the retention count
+            Write-AdcsToolsLog -Log $Log -Message "Removing archives beyond the retention count of $RetentionCount..."
+            $ExpiredArchives = @(Get-ChildItem -Path $RemotePath -Filter "cabackup_${Hostname}_*.zip" | Sort-Object -Property LastWriteTime -Descending | Select-Object -Skip $RetentionCount)
+
+            ForEach ($ExpiredArchive in $ExpiredArchives) {
+
+                Remove-Item -Path $ExpiredArchive.FullName -Force
+                Write-AdcsToolsLog -Log $Log -Message "Deleted archive '$($ExpiredArchive.FullName)'."
 
             }
 
@@ -124,306 +586,21 @@ Function Backup-CertificateServicesDatabase {
 
         Else {
 
-            # A password prompt is not possible in a non-interactive session
-            $NonInteractive = (-Not [Environment]::UserInteractive) -or ([Environment]::GetCommandLineArgs() -match '^-NonI')
-
-            If ($NonInteractive) {
-
-                Throw 'The Password parameter is required when using IncludePrivateKey in a non-interactive session.'
-
-            }
-
-            # Prompt user for password and validate
-            Do {
-
-                # Prompt user for password
-                $Password = Read-Host 'Enter a password to protect the exported private key(s)' -AsSecureString
-                $Password2 = Read-Host 'Confirm password' -AsSecureString
-
-                # Reject empty passwords
-                If ($Password.Length -eq 0) {
-
-                    Write-Warning 'The password must not be empty. Please try again.'
-                    $Match = $false
-                    Continue
-
-                }
-
-                # Compare passwords case-sensitively without retaining plaintext copies
-                $Bstr1 = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Password)
-                $Bstr2 = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Password2)
-
-                Try {
-
-                    $Match = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($Bstr1) -ceq [Runtime.InteropServices.Marshal]::PtrToStringBSTR($Bstr2)
-
-                }
-
-                Finally {
-
-                    # Zero and free the unmanaged copies of the password
-                    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($Bstr1)
-                    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($Bstr2)
-
-                }
-
-                # Check if passwords match
-                If (-Not $Match) {
-
-                    Write-Warning 'Passwords do not match. Please try again.'
-
-                }
-
-            }
-
-            # Repeat until passwords match
-            While (-Not $Match)
+            Write-AdcsToolsLog -Log $Log -Message 'RemotePath not specified. No archive file created.'
 
         }
-
-    }
-
-    # Create the local backup folder and restrict its permissions before any sensitive data is written
-    If (-Not (Test-Path $LocalPath)) {
-
-        Write-Verbose "Creating local backup folder $LocalPath..."
-        New-Item -Path $LocalPath -ItemType Directory | Out-Null
-
-    }
-
-    Write-Verbose 'Restricting backup folder permissions to SYSTEM and Administrators...'
-    $Acl = Get-Acl -Path $LocalPath
-    $Acl.SetAccessRuleProtection($true, $false)
-
-    ForEach ($Identity in 'NT AUTHORITY\SYSTEM', 'BUILTIN\Administrators') {
-
-        $Acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($Identity, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
-
-    }
-
-    Set-Acl -Path $LocalPath -AclObject $Acl
-
-    # Validate the remote path early so a bad target fails before the backup runs
-    If ($RemotePath) {
-
-        # Check for existing archive folder. Create if not found.
-        Write-Verbose "Checking for existing archive folder `"$RemotePath`"."
-        If (-Not (Test-Path $RemotePath)) {
-
-            Try {
-
-                Write-Verbose 'Archive path not found. Creating folder...'
-                New-Item -Path $RemotePath -ItemType Directory -ErrorAction Stop | Out-Null
-
-            }
-
-            Catch {
-
-                Throw "Unable to create remote archive folder `"$RemotePath`". $($_.Exception.Message)"
-
-            }
-
-        }
-
-    }
-
-    # Remove artifacts from previous runs so stale data is never archived
-    Write-Verbose 'Removing artifacts from previous backups...'
-    $StaleArtifacts = @('*.reg', '*.p12', 'csp.txt', 'templates.txt', 'dblocation.txt', 'sid.txt', 'cacert.txt', 'CAPolicy.inf')
-
-    ForEach ($Artifact in $StaleArtifacts) {
-
-        Remove-Item -Path (Join-Path -Path $LocalPath -ChildPath $Artifact) -Force -ErrorAction SilentlyContinue
-
-    }
-
-    If (Test-Path $StagingPath) {
-
-        Remove-Item $StagingPath -Recurse -Force
-
-    }
-
-    # Backup the CA database to a staging folder so the previous backup is preserved if this backup fails
-    Write-Verbose "Backing up the CA database on $Hostname..."
-
-    Try {
-
-        Backup-CARoleService -Path $StagingPath -DatabaseOnly -ErrorAction Stop
 
     }
 
     Catch {
 
-        Throw "CA database backup failed. $($_.Exception.Message)"
+        $FailureMessage = $_.Exception.Message
+        Write-AdcsToolsLog -Log $Log -Message "Backup failed. $FailureMessage" -Level ERROR
+        Throw
 
     }
 
-    # Verify the staged backup contains the database before replacing the previous backup
-    $StagedDatabase = Join-Path -Path $StagingPath -ChildPath 'DataBase'
-
-    If (-Not (Get-ChildItem -Path $StagedDatabase -Filter '*.edb' -ErrorAction SilentlyContinue)) {
-
-        Throw "CA database backup completed but no database (.edb) file was found in $StagedDatabase."
-
-    }
-
-    # Replace the previous backup with the verified staged backup
-    If (Test-Path $BackupDBPath) {
-
-        Write-Verbose 'Deleting previous backup...'
-        Remove-Item $BackupDBPath -Recurse -Force
-
-    }
-
-    Move-Item -Path $StagedDatabase -Destination $BackupDBPath
-    Remove-Item $StagingPath -Recurse -Force
-
-    # Backup CA certificate(s) and private key(s)
-    If ($IncludePrivateKey) {
-
-        Try {
-
-            Backup-CARoleService -Path $LocalPath -Password $Password -KeyOnly -Force -ErrorAction Stop
-
-        }
-
-        Catch {
-
-            Throw "CA private key backup failed. $($_.Exception.Message)"
-
-        }
-
-    }
-
-    # Export CA configuration registry entries
-    Write-Verbose 'Exporting CA registry entries...'
-    $RegFile = Join-Path -Path $LocalPath -ChildPath "$Hostname.reg"
-    reg.exe export 'HKLM\System\CurrentControlSet\Services\CertSvc\Configuration' $RegFile /y | Out-Null
-
-    If ($LASTEXITCODE -ne 0) {
-
-        Throw "CA registry export failed with exit code $LASTEXITCODE."
-
-    }
-
-    # Copy CAPolicy.inf
-    If (Test-Path "$env:systemroot\CAPolicy.inf") {
-
-        Write-Verbose 'Backing up CAPolicy.inf...'
-        Copy-Item "$env:systemroot\CAPolicy.inf" $LocalPath
-
-    }
-
-    # Record existing CSP algorithm and key length
-    Write-Verbose 'Recording existing CSP algorithm and key length...'
-    certutil.exe -getreg 'CA\CSP\*' | Out-File -FilePath (Join-Path -Path $LocalPath -ChildPath 'csp.txt') -Encoding utf8
-
-    If ($LASTEXITCODE -ne 0) {
-
-        Write-Warning "certutil.exe -getreg returned exit code $LASTEXITCODE. CSP information may be incomplete."
-
-    }
-
-    # Record published templates
-    Write-Verbose 'Recording published templates...'
-    certutil.exe -catemplates | Out-File -FilePath (Join-Path -Path $LocalPath -ChildPath 'templates.txt') -Encoding utf8
-
-    If ($LASTEXITCODE -ne 0) {
-
-        Write-Warning "certutil.exe -catemplates returned exit code $LASTEXITCODE. Template information may be incomplete."
-
-    }
-
-    # Record CA database and log file locations
-    Write-Verbose 'Recording CA database and log file locations...'
-    $CertSvcConfigPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\CertSvc\Configuration'
-    $DbLocationFile = Join-Path -Path $LocalPath -ChildPath 'dblocation.txt'
-    $DbNames = @('DBDirectory', 'DBLogDirectory', 'DBSystemDirectory', 'DBTempDirectory')
-
-    $DbOutput = ForEach ($Name in $DbNames) {
-
-        $Value = (Get-ItemProperty -Path $CertSvcConfigPath -Name $Name -ErrorAction SilentlyContinue).$Name
-        "$Name = $Value"
-
-    }
-
-    $DbOutput | Out-File -FilePath $DbLocationFile -Encoding utf8
-
-    # Record machine SID if domain-joined (useful for server migrations)
-    If ((Get-CimInstance -ClassName Win32_ComputerSystem).PartOfDomain) {
-
-        Write-Verbose 'Recording machine SID...'
-
-        Try {
-
-            Get-Sid -SidType Machine -ErrorAction Stop | Out-File -FilePath (Join-Path -Path $LocalPath -ChildPath 'sid.txt') -Encoding utf8
-
-        }
-
-        Catch {
-
-            Write-Warning "Unable to record machine SID. $($_.Exception.Message)"
-
-        }
-
-    }
-
-    # Extract CA name
-    $Subject = (Get-ItemProperty -Path $CertSvcConfigPath).Active
-
-    # Search local computer certificate store for newest CA signing certificate
-    $Escaped = [regex]::Escape($Subject)
-    $CaCert = Get-ChildItem -Path Cert:\LocalMachine\My | Where-Object { $_.Subject -match "CN=$Escaped(,|$)" -and $_.HasPrivateKey } | Sort-Object -Property NotBefore -Descending | Select-Object -First 1
-
-    # Record current CA signing certificate thumbprint (useful for server migrations)
-    If ($null -eq $CaCert) {
-
-        Write-Warning "No certificate matching CA name `"$Subject`" was found in the local machine store. The CA certificate thumbprint was not recorded."
-
-    }
-
-    Else {
-
-        $CaCert.Thumbprint | Out-File -FilePath (Join-Path -Path $LocalPath -ChildPath 'cacert.txt') -Encoding utf8
-
-    }
-
-    # Create archive file in remote location
-    $ArchivePath = $null
-
-    If ($RemotePath) {
-
-        # Use a timestamped archive name so a failed run never overwrites the last known good archive
-        $ArchivePath = Join-Path -Path $RemotePath -ChildPath "cabackup_${Hostname}_$Timestamp.zip"
-
-        Write-Verbose "Creating archive file $ArchivePath..."
-
-        Try {
-
-            # Use ZipFile directly to avoid the Compress-Archive file size limitation in Windows PowerShell 5.1
-            Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
-
-            If (Test-Path $ArchivePath) {
-
-                Remove-Item $ArchivePath -Force
-
-            }
-
-            [System.IO.Compression.ZipFile]::CreateFromDirectory($LocalPath, $ArchivePath, [System.IO.Compression.CompressionLevel]::Optimal, $true)
-
-        }
-
-        Catch {
-
-            Throw "Unable to create archive file $ArchivePath. $($_.Exception.Message)"
-
-        }
-
-        # Remove archives beyond the retention count
-        Write-Verbose "Removing archives beyond the retention count of $RetentionCount..."
-        Get-ChildItem -Path $RemotePath -Filter "cabackup_${Hostname}_*.zip" | Sort-Object -Property LastWriteTime -Descending | Select-Object -Skip $RetentionCount | Remove-Item -Force
-
-    }
+    Write-AdcsToolsLog -Log $Log -Message 'Backup-CertificateServicesDatabase finished.'
 
     # Return a result object describing the completed backup
     [PSCustomObject]@{
@@ -440,10 +617,10 @@ Function Backup-CertificateServicesDatabase {
 }
 
 # SIG # Begin signature block
-# MIIk6wYJKoZIhvcNAQcCoIIk3DCCJNgCAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MIIk7AYJKoZIhvcNAQcCoIIk3TCCJNkCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBX049aRFYUm7bo
-# eoJsJrK7XCKUKespBs80e0Y98qMvyqCCH6YwggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDcRC6SwRR8QpaT
+# DmCbmlNH3CIxjri0STiuJGJptl7gnaCCH6YwggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -575,25 +752,25 @@ Function Backup-CertificateServicesDatabase {
 # nJll38F0cuJG7uEBYTptMSbhdhGQDpOXgpIUsWTjd6xpR6oaQf/DJbg3s6KCLPAl
 # Z66RzIg9sC+NJpud/v4+7RWsWCiKi9EOLLHfMR2ZyJ/+xhCx9yHbxtl5TPau1j/1
 # MIDpMPx0LckTetiSuEtQvLsNz3Qbp7wGWqbIiOWCnb5WqxL3/BAPvIXKUjPSxyZs
-# q8WhbaM2tszWkPZPubdcMIIG7TCCBNWgAwIBAgIQCoDvGEuN8QWC0cR2p5V0aDAN
+# q8WhbaM2tszWkPZPubdcMIIG7TCCBNWgAwIBAgIQCE/cM09+RU7bww+P+ZIYNTAN
 # BgkqhkiG9w0BAQsFADBpMQswCQYDVQQGEwJVUzEXMBUGA1UEChMORGlnaUNlcnQs
 # IEluYy4xQTA/BgNVBAMTOERpZ2lDZXJ0IFRydXN0ZWQgRzQgVGltZVN0YW1waW5n
-# IFJTQTQwOTYgU0hBMjU2IDIwMjUgQ0ExMB4XDTI1MDYwNDAwMDAwMFoXDTM2MDkw
-# MzIzNTk1OVowYzELMAkGA1UEBhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMu
+# IFJTQTQwOTYgU0hBMjU2IDIwMjUgQ0ExMB4XDTI2MDgwNTAwMDAwMFoXDTM3MTEw
+# NDIzNTk1OVowYzELMAkGA1UEBhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMu
 # MTswOQYDVQQDEzJEaWdpQ2VydCBTSEEyNTYgUlNBNDA5NiBUaW1lc3RhbXAgUmVz
-# cG9uZGVyIDIwMjUgMTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBANBG
-# rC0Sxp7Q6q5gVrMrV7pvUf+GcAoB38o3zBlCMGMyqJnfFNZx+wvA69HFTBdwbHwB
-# SOeLpvPnZ8ZN+vo8dE2/pPvOx/Vj8TchTySA2R4QKpVD7dvNZh6wW2R6kSu9RJt/
-# 4QhguSssp3qome7MrxVyfQO9sMx6ZAWjFDYOzDi8SOhPUWlLnh00Cll8pjrUcCV3
-# K3E0zz09ldQ//nBZZREr4h/GI6Dxb2UoyrN0ijtUDVHRXdmncOOMA3CoB/iUSROU
-# INDT98oksouTMYFOnHoRh6+86Ltc5zjPKHW5KqCvpSduSwhwUmotuQhcg9tw2YD3
-# w6ySSSu+3qU8DD+nigNJFmt6LAHvH3KSuNLoZLc1Hf2JNMVL4Q1OpbybpMe46Yce
-# NA0LfNsnqcnpJeItK/DhKbPxTTuGoX7wJNdoRORVbPR1VVnDuSeHVZlc4seAO+6d
-# 2sC26/PQPdP51ho1zBp+xUIZkpSFA8vWdoUoHLWnqWU3dCCyFG1roSrgHjSHlq8x
-# ymLnjCbSLZ49kPmk8iyyizNDIXj//cOgrY7rlRyTlaCCfw7aSUROwnu7zER6EaJ+
-# AliL7ojTdS5PWPsWeupWs7NpChUk555K096V1hE0yZIXe+giAwW00aHzrDchIc2b
-# Qhpp0IoKRR7YufAkprxMiXAJQ1XCmnCfgPf8+3mnAgMBAAGjggGVMIIBkTAMBgNV
-# HRMBAf8EAjAAMB0GA1UdDgQWBBTkO/zyMe39/dfzkXFjGVBDz2GM6DAfBgNVHSME
+# cG9uZGVyIDIwMjYgMTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBALZ7
+# pvLJ/s1K+NSbTGWz/TjGMPh8CQ6RucZCLv5anHzWJjF/NWJrFIhy24fcpKXlgRik
+# y4WAawDfU3YP0BMxt9l3Dm5oCG5Z69AqEN1kgHg2epx+l+lZBcmJCcN0ASURML5u
+# FIS80sZsDwO3BSkUxDjLJhBI+qiZP3aixAC/qEGLjsBNlLol9VZ7pfGEXiMlneJI
+# C5/YKuizVzNFKZZEeoy/0B8Zm+nzKBgSWG52lCO1w+nCg6XpCtklTJXeIg283hw7
+# TmmsZXR+SMbjbrEOvZ3fP2VxIgeR28Y90ZStd3F9VuA5RVynb/whITPAo9b75Zr4
+# Ta6Mj3URm26QZYMn/FnbuTegcoRcFEZ9FOqM5T6MTdtr/n74lIT/ug0eeOzmZ6QT
+# Fg33otX+bFRsIolvykE1jive4PuESaT8zzVeFWDAMDtozNgLctkGD1ZjkEyZtJrL
+# l5ya0m5doH/ScpaZCZVl6pNUOCybMc/kxC6EAmSJY24L0yYKD1Nkddsnb/ItVKi/
+# 2nXpQNMu1PT5prW83vV8d67WowuUs0HdY4H8AMLGvdL/WHEj3ZnqMqAQQP9u3Ai9
+# t+5eQ02GDwy0ODjdzi0xlp70W+ow63/0++YDEX1M0iwgUHwbrJvfpklkZQvw3+kv
+# 3vUPItdwroczk9icflf55W1zOEKAcJVAIXpcMCU9AgMBAAGjggGVMIIBkTAMBgNV
+# HRMBAf8EAjAAMB0GA1UdDgQWBBQUyWOKMC7USvtulPPm40B+9ezN4jAfBgNVHSME
 # GDAWgBTvb1NK6eQGfHrK4pBW9i/USezLTjAOBgNVHQ8BAf8EBAMCB4AwFgYDVR0l
 # AQH/BAwwCgYIKwYBBQUHAwgwgZUGCCsGAQUFBwEBBIGIMIGFMCQGCCsGAQUFBzAB
 # hhhodHRwOi8vb2NzcC5kaWdpY2VydC5jb20wXQYIKwYBBQUHMAKGUWh0dHA6Ly9j
@@ -601,40 +778,40 @@ Function Backup-CertificateServicesDatabase {
 # Z1JTQTQwOTZTSEEyNTYyMDI1Q0ExLmNydDBfBgNVHR8EWDBWMFSgUqBQhk5odHRw
 # Oi8vY3JsMy5kaWdpY2VydC5jb20vRGlnaUNlcnRUcnVzdGVkRzRUaW1lU3RhbXBp
 # bmdSU0E0MDk2U0hBMjU2MjAyNUNBMS5jcmwwIAYDVR0gBBkwFzAIBgZngQwBBAIw
-# CwYJYIZIAYb9bAcBMA0GCSqGSIb3DQEBCwUAA4ICAQBlKq3xHCcEua5gQezRCESe
-# Y0ByIfjk9iJP2zWLpQq1b4URGnwWBdEZD9gBq9fNaNmFj6Eh8/YmRDfxT7C0k8FU
-# FqNh+tshgb4O6Lgjg8K8elC4+oWCqnU/ML9lFfim8/9yJmZSe2F8AQ/UdKFOtj7Y
-# MTmqPO9mzskgiC3QYIUP2S3HQvHG1FDu+WUqW4daIqToXFE/JQ/EABgfZXLWU0zi
-# TN6R3ygQBHMUBaB5bdrPbF6MRYs03h4obEMnxYOX8VBRKe1uNnzQVTeLni2nHkX/
-# QqvXnNb+YkDFkxUGtMTaiLR9wjxUxu2hECZpqyU1d0IbX6Wq8/gVutDojBIFeRlq
-# AcuEVT0cKsb+zJNEsuEB7O7/cuvTQasnM9AWcIQfVjnzrvwiCZ85EE8LUkqRhoS3
-# Y50OHgaY7T/lwd6UArb+BOVAkg2oOvol/DJgddJ35XTxfUlQ+8Hggt8l2Yv7roan
-# cJIFcbojBcxlRcGG0LIhp6GvReQGgMgYxQbV1S3CrWqZzBt1R9xJgKf47CdxVRd/
-# ndUlQ05oxYy2zRWVFjF7mcr4C34Mj3ocCVccAvlKV9jEnstrniLvUxxVZE/rptb7
-# IRE2lskKPIJgbaP5t2nGj/ULLi49xTcBZU8atufk+EMF/cWuiC7POGT75qaL6vdC
-# vHlshtjdNXOCIUjsarfNZzGCBJswggSXAgEBMH0waTELMAkGA1UEBhMCVVMxFzAV
+# CwYJYIZIAYb9bAcBMA0GCSqGSIb3DQEBCwUAA4ICAQCNxTphHp1SCt+ZrAmAfn0o
+# QLFr0mLywSLaDXQIENoyKqxrFbJblzCVP/pkXmwXOdrOpWygLzlT12os5ipDCy35
+# RBCg2UMeApEtrfGhz45F4Wt4WGdNdIbRWt3YTYJmpR+b7lr4d7Uwn+H600u4D7Rn
+# OGf8Wj4UNgAdZkfHhHv1mx9EVh71SJelcEN/oORSjXzdjfw1iZH9d8Nh/thn6hH2
+# 3d+VsPAr6GAYyzSA02nXD1nYLI7Ijmiv+xLCiYC41DSFYL3GhTiy0PxpawPtGRya
+# BVGzq+UiTfM8pD7KVyF5aQyWP4KhVGUUTnmm/RlYJoW3TiXA/+t0YcT2oRVBm3JE
+# TjajHug2AL+v5jhtKVnd3D0rbHXEu27o+Q8p4sEWPMqKDB+qbceb6T/6WcwTwXmQ
+# 9lOCLLYcsQeSWmvKqzpAec9etE14jOQAzLKWdE3w/TCaKtLRaRT7LCkRYVnhA2D7
+# 3FLje1O5b3HR5eHs0NzU/+xX7NbEdcofy0W3Wdwd1XOqtlpg/JgwtKfZM5dqO94l
+# bUveOiJBI+xZEbGRsMNbXmMREUTgu+Oca7Y73MPWcslIx2VhkSKSXjDbD6rgg39H
+# 5Mh7QfieAIjWagkJNt68Yfim6cjEzVSiLSeZfdkr5dtFPTW6jATlWJdYeeDRGCya
+# tf8R1hSjzSvdN8yWQPT9gzGCBJwwggSYAgEBMH0waTELMAkGA1UEBhMCVVMxFzAV
 # BgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2VydCBUcnVzdGVk
 # IEc0IENvZGUgU2lnbmluZyBSU0E0MDk2IFNIQTM4NCAyMDIxIENBMQIQDsYrSCrm
 # UJuvTRscProh/zANBglghkgBZQMEAgEFAKCBhDAYBgorBgEEAYI3AgEMMQowCKAC
 # gAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwGCisGAQQBgjcCAQsx
-# DjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAffV48hWG9cAZ0Fh2B7xuh
-# 3CvsKbDLaBsod/8POP4wADALBgcqhkjOPQIBBQAERjBEAiAQZYBKo/DShxTiC1Ij
-# EKi5vyW1vxQQqOmbrsGIzUEz1gIgOmAm1taOaKIEdyjh29wBGss+d/2/aShvTUQA
-# HjyV9WKhggMmMIIDIgYJKoZIhvcNAQkGMYIDEzCCAw8CAQEwfTBpMQswCQYDVQQG
-# EwJVUzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNVBAMTOERpZ2lDZXJ0
-# IFRydXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYgU0hBMjU2IDIwMjUgQ0Ex
-# AhAKgO8YS43xBYLRxHanlXRoMA0GCWCGSAFlAwQCAQUAoGkwGAYJKoZIhvcNAQkD
-# MQsGCSqGSIb3DQEHATAcBgkqhkiG9w0BCQUxDxcNMjYwNzI3MDQwMjUyWjAvBgkq
-# hkiG9w0BCQQxIgQgeuIapyL2wjf8v15VIgBt1K1Y1rdm43+Jq659/Z1Q7FAwDQYJ
-# KoZIhvcNAQEBBQAEggIAhp69TgRMCD+ez95i6ToyIrC7H5jeNDEJ5lBOaxoJ7GPO
-# Otwk5jwLmdOPsloIGRiax83F+8Gv7XSMM/hpYNiEkEtovl0atfC5E7jgkGdlWQf3
-# E68oQCfpJoiC47MpI4BK/hipuz1ysQ9MqXD38cWYvyaZlrJ0qY183FL4vOrb+Ftr
-# 5XUSOoNRzj1uXWg6e+Ssx+ecjGzsao0uT1fZkWNq6VmyaENFHlEm5OySGDj9MxYp
-# 5Tyes0ogp50zS95xrGguQRedzKFEmOoukfsna0Amfz7jUf3dBEHJISLIjWG5F86Z
-# a07sW1bQhkougyzH5LZ9ARgKLc7Rfab5S1WMNiknXZkoAhopdDqFsof8DzBGLPbl
-# YpSNPq1YVNXaGK5d75JhRKqD9EkU5pwIbDFP4UCZ/jalMJEDMNvLsvhyvVb5hbNe
-# 1l12D5bpXClDbALV2QFZPs5HOxwILzMOKx8PrcGMgrbYZO9g+O7AsbjsTYefuyxO
-# cngsrRlr6k4gCX9gEWJn93N6fczx8GW9hGWDm5m0naFwv0NP91HFWnZyeG5eixok
-# ky76aVIllYsqIt0X4Bs1QfimWiqT7AaSQo9efCIcZLZJJBxSCMRwlOfV4DRvTWd5
-# jsR7Rb1W76gqJsBV6t/G77mw0/PrTUB/fJbwICjtvJDU1UMpajxYEH6cHdzfYNg=
+# DjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDgxaLcfwhnPWNYxeOA3F6U
+# d2EuVdeZNhTCGnmks4voozALBgcqhkjOPQIBBQAERzBFAiEAu5PGbGESSNkn0WOw
+# b0Ysv5TczMeb8QsMEMKEr7bfX3ACIHhsbfWWJ7QIdUU0RuGX7BMnlpE+dkMXcsfX
+# MCcWRDnmoYIDJjCCAyIGCSqGSIb3DQEJBjGCAxMwggMPAgEBMH0waTELMAkGA1UE
+# BhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2Vy
+# dCBUcnVzdGVkIEc0IFRpbWVTdGFtcGluZyBSU0E0MDk2IFNIQTI1NiAyMDI1IENB
+# MQIQCE/cM09+RU7bww+P+ZIYNTANBglghkgBZQMEAgEFAKBpMBgGCSqGSIb3DQEJ
+# AzELBgkqhkiG9w0BBwEwHAYJKoZIhvcNAQkFMQ8XDTI2MTIyMTE2NTUwNVowLwYJ
+# KoZIhvcNAQkEMSIEINBiY/Ag62BhXb0TrvtnXppuRq3mbpMJk3pagu2zgwBAMA0G
+# CSqGSIb3DQEBAQUABIICAG0ZD+uGvAadiEv0BVpEqpxr3qJTCmrzm2vS8tWyXnVb
+# NVebwuJLo76xAs5CbjrETaemj8AP8TqLKTdV6nBYciWuqB71yq6Z3TUUc1TKhuQ0
+# Y1aFmOxIMtEUYNdcpGjMmVr1gRbJNW/OMeIJbBKtz8p4CKWHVvQCmRK/HaWP5v5T
+# sFDvAzEgdzGQ5FxNrRnNpJFhxXrsxWWiwNZ7LPJ3hitSPhwtoLOUJlKxtmr+V4Af
+# w1dIY4/YImarsu7jNnQmpL/rnZHQsqpShp8k+h/zuEqFbd2u4+i6lhuapT/7Acb/
+# n++NkCO00GV5plF/9q8wNZ1F+6DIG9p9O/K5f6gmPF83fZf5mQK2JV/kHwCF5zwE
+# QxpDE7iPRW+q2lHJPcb0OCxBnPHNhAbU1WILhoM0FdyQMw9OsxxSz+AbhUO7RGBd
+# pcmPzDL42HQluMpONIdIN82dHU6UVPagsUXmnizJA/tV8SygZOpXf3A0P+4naVlQ
+# UU17EkTR4nqkNvHY2Yw1qoHhSSkG5fvcEo/IYGCHfMwTYjsaH7Fx8xsv9W/hdHEC
+# F6MqGXU3UBnlded1QjHg+4+d69fSGtlDUvbQ4hK/DIKHf3mlID+tVEGTP4TkInV2
+# ysj3TXGeZoBF9HS2cpb55eaerv4uSYi7UeUY4UDCg3kZikffqeUvrSrd8BfZ5lZg
 # SIG # End signature block

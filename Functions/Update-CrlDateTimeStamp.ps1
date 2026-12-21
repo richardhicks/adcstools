@@ -15,6 +15,12 @@
 .PARAMETER RetryDelaySeconds
     The number of seconds to wait between retries. The default value is 5.
 
+.PARAMETER LogPath
+    The folder the text log file is written to. The folder is created if it does not exist. The default value is $env:ProgramData\RMHCI\PowerShell.
+
+.PARAMETER LogRetentionDays
+    The number of days to keep log files written by this function. Older log files in the LogPath folder are deleted at the start of each run. Specify 0 to keep all log files. The default value is 30.
+
 .PARAMETER RegisterScheduledTask
     Registers a scheduled task on the local CA server that runs this function whenever security event ID 4872 (Certificate Services published the CRL) is logged. A daily trigger is also added as a safety net. The event log source used by the function is also registered. The task imports the ADCSTools module from its current installation path, so run this command again after the module is updated or moved.
 
@@ -37,6 +43,11 @@
     Running this PowerShell command reports which CRL files would be updated without making any changes.
 
 .EXAMPLE
+    Update-CrlDateTimeStamp -LogPath 'D:\Logs\PKI' -LogRetentionDays 90
+
+    Running this PowerShell command updates the CRL file timestamps, writes the log file to D:\Logs\PKI, and deletes log files from earlier runs that are older than 90 days.
+
+.EXAMPLE
     Update-CrlDateTimeStamp -RegisterScheduledTask
 
     Running this PowerShell command registers a scheduled task running as SYSTEM that imports the ADCSTools module and runs Update-CrlDateTimeStamp with a 5 second delay each time security event ID 4872 is logged, and once daily as a backup.
@@ -49,6 +60,10 @@
     Publication locations are discovered from the CRLPublicationURLs registry value of the active CA. Only entries flagged for base CRL (1) or delta CRL (64) publication that refer to file system paths are used. LDAP and HTTP entries are ignored. All CRL files in each discovered folder are processed, which covers renewed CA keys and delta CRLs without special handling.
 
     Each run writes a single summary event to the Application event log using the source Update-CrlDateTimeStamp. Event ID 1000 (Information) is logged when the run completes without issues, event ID 1001 (Warning) when a location was not accessible or a file could not be updated, and event ID 1002 (Error) when the function terminates unexpectedly. No events are written when the WhatIf parameter is specified. The event log source is registered by the RegisterScheduledTask parameter. If the source does not exist and cannot be created, a warning is displayed and the run continues.
+
+    Each run also writes a text log file named Update-CrlDateTimeStamp-<yyyyMMdd-HHmmss>.log to the folder specified by the LogPath parameter. The log records the locations and files processed, retries, warnings, errors, and the run summary, whether or not the Verbose parameter is specified. Runs with the WhatIf parameter are logged as well, but expired log files are not deleted. If the log folder or file cannot be written, a warning is displayed and the run continues without a log file. Registering the scheduled task is not logged.
+
+    Logging uses the private ADCSTools module functions Start-AdcsToolsLog and Write-AdcsToolsLog. To use this function outside the module, dot-source Start-AdcsToolsLog.ps1 and Write-AdcsToolsLog.ps1 along with this file. A scheduled task registered from a standalone copy loads all three files from the folder this file is in.
 
     Security event ID 4872 is only logged when success auditing is enabled for the Certification Services subcategory (auditpol /set /subcategory:"Certification Services" /success:enable) and the CA audit filter includes revocation and CRL publishing (certutil -setreg CA\AuditFilter 127 followed by a restart of the CertSvc service).
 
@@ -65,9 +80,9 @@
     https://www.richardhicks.com/
 
 .NOTES
-    Version:        1.0
+    Version:        1.1
     Creation Date:  September 2, 2026
-    Last Updated:   September 2, 2026
+    Last Updated:   December 20, 2026
     Author:         Richard Hicks
     Organization:   Richard M. Hicks Consulting, Inc.
     Contact:        rich@richardhicks.com
@@ -94,6 +109,12 @@ Function Update-CrlDateTimeStamp {
         [Parameter(ParameterSetName = 'Update')]
         [ValidateRange(1, 60)]
         [int]$RetryDelaySeconds = 5,
+        [Parameter(ParameterSetName = 'Update')]
+        [ValidateNotNullOrEmpty()]
+        [string]$LogPath = (Join-Path -Path $env:ProgramData -ChildPath 'RMHCI\PowerShell'),
+        [Parameter(ParameterSetName = 'Update')]
+        [ValidateRange(0, 3650)]
+        [int]$LogRetentionDays = 30,
         [Parameter(ParameterSetName = 'Register', Mandatory)]
         [switch]$RegisterScheduledTask,
         [Parameter(ParameterSetName = 'Register')]
@@ -119,7 +140,10 @@ Function Update-CrlDateTimeStamp {
     # Warnings collected during the run for the summary event
     $Issues = [System.Collections.Generic.List[string]]::new()
 
-    # Writes a warning to the console and records it for the summary event
+    # Log object from Start-AdcsToolsLog. Its Path stays empty until the log is started (logging is skipped when registering the task)
+    $Log = [PSCustomObject]@{ Path = $null }
+
+    # Writes a warning to the console and log file and records it for the summary event
     Function Write-CrlTimestampWarning {
 
         [CmdletBinding()]
@@ -130,7 +154,7 @@ Function Update-CrlDateTimeStamp {
 
         )
 
-        Write-Warning $Message
+        Write-AdcsToolsLog -Log $Log -Message $Message -Level WARNING
         $Issues.Add($Message)
 
     }
@@ -150,7 +174,7 @@ Function Update-CrlDateTimeStamp {
 
         If ($WhatIfPreference) {
 
-            Write-Verbose 'Skipping event log entry (WhatIf).'
+            Write-AdcsToolsLog -Log $Log -Message 'Skipping event log entry (WhatIf).'
             Return
 
         }
@@ -160,18 +184,18 @@ Function Update-CrlDateTimeStamp {
             If (-Not [System.Diagnostics.EventLog]::SourceExists($EventSource)) {
 
                 [System.Diagnostics.EventLog]::CreateEventSource($EventSource, $EventLogName)
-                Write-Verbose "Created event log source '$EventSource' in the $EventLogName log."
+                Write-AdcsToolsLog -Log $Log -Message "Created event log source '$EventSource' in the $EventLogName log."
 
             }
 
             [System.Diagnostics.EventLog]::WriteEntry($EventSource, $Message, $EntryType, $EventId)
-            Write-Verbose "Logged event ID $EventId ($EntryType) to the $EventLogName log."
+            Write-AdcsToolsLog -Log $Log -Message "Logged event ID $EventId ($EntryType) to the $EventLogName log."
 
         }
 
         Catch {
 
-            Write-Warning "Unable to write to the $EventLogName event log. $($_.Exception.Message)"
+            Write-AdcsToolsLog -Log $Log -Message "Unable to write to the $EventLogName event log. $($_.Exception.Message)" -Level WARNING
 
         }
 
@@ -340,7 +364,7 @@ Function Update-CrlDateTimeStamp {
         $CaConfigPath = Join-Path -Path $CertSvcConfigPath -ChildPath $CaName
         $PublicationUrls = (Get-ItemProperty -Path $CaConfigPath -Name 'CRLPublicationURLs' -ErrorAction Stop).CRLPublicationURLs
 
-        Write-Verbose "Active CA is '$CaName'."
+        Write-AdcsToolsLog -Log $Log -Message "Active CA is '$CaName'."
 
         # Token values used in publication URL templates
         $SanitizedName = $CaName -replace '[\\/:*?"<>|]', '_'
@@ -369,7 +393,7 @@ Function Update-CrlDateTimeStamp {
             # Only locations the CA writes base or delta CRLs to
             If (($Flags -band ($CsUrlServerPublish -bor $CsUrlServerPublishDelta)) -eq 0) {
 
-                Write-Verbose "Skipping '$Template' (not a publishing location)."
+                Write-AdcsToolsLog -Log $Log -Message "Skipping '$Template' (not a publishing location)."
                 Continue
 
             }
@@ -377,7 +401,7 @@ Function Update-CrlDateTimeStamp {
             # Only file system locations
             If ($Template -match '^(ldap|https?):') {
 
-                Write-Verbose "Skipping '$Template' (not a file system location)."
+                Write-AdcsToolsLog -Log $Log -Message "Skipping '$Template' (not a file system location)."
                 Continue
 
             }
@@ -421,7 +445,7 @@ Function Update-CrlDateTimeStamp {
 
             }
 
-            Write-Verbose "Discovered CRL publication folder '$Folder'."
+            Write-AdcsToolsLog -Log $Log -Message "Discovered CRL publication folder '$Folder'."
             Write-Output $Folder
 
         }
@@ -457,7 +481,7 @@ Function Update-CrlDateTimeStamp {
 
         }
 
-        # The task starts a new PowerShell session on every run, so the module (or this file when used standalone) must be loaded before the function is called
+        # The task starts a new PowerShell session on every run, so the module (or this file and the log helper files when used standalone) must be loaded before the function is called
         $Module = $ExecutionContext.SessionState.Module
 
         If ($Null -ne $Module) {
@@ -471,7 +495,9 @@ Function Update-CrlDateTimeStamp {
         Else {
 
             $LoadPath = $PSCommandPath
-            $LoadCommand = ". '$LoadPath'"
+            $FunctionFolder = Split-Path -Path $LoadPath -Parent
+            $LoadFiles = @('Start-AdcsToolsLog.ps1', 'Write-AdcsToolsLog.ps1' | ForEach-Object { Join-Path -Path $FunctionFolder -ChildPath $_ }) + $LoadPath
+            $LoadCommand = ($LoadFiles | ForEach-Object { ". '$_'" }) -join '; '
 
         }
 
@@ -512,6 +538,9 @@ Function Update-CrlDateTimeStamp {
 
     }
 
+    # Start the log file and delete expired log files. A failure here never aborts the run
+    $Log = Start-AdcsToolsLog -Name 'Update-CrlDateTimeStamp' -Path $LogPath -RetentionDays $LogRetentionDays -BoundParameters $PSBoundParameters
+
     $Results = [System.Collections.Generic.List[PSCustomObject]]::new()
 
     Try {
@@ -519,7 +548,7 @@ Function Update-CrlDateTimeStamp {
         # Wait for the CA to finish writing files when triggered by an event
         If ($DelaySeconds -gt 0) {
 
-            Write-Verbose "Waiting $DelaySeconds seconds before processing."
+            Write-AdcsToolsLog -Log $Log -Message "Waiting $DelaySeconds seconds before processing."
             Start-Sleep -Seconds $DelaySeconds
 
         }
@@ -542,6 +571,8 @@ Function Update-CrlDateTimeStamp {
             Throw 'No CRL publication locations were found.'
 
         }
+
+        Write-AdcsToolsLog -Log $Log -Message "Processing $($Locations.Count) location(s): $($Locations -join ', ')"
 
         # Collect CRL files
         $CrlFiles = ForEach ($Location in $Locations) {
@@ -598,7 +629,7 @@ Function Update-CrlDateTimeStamp {
 
                     If ($File.LastWriteTimeUtc -eq $ThisUpdate -and $File.CreationTimeUtc -eq $ThisUpdate) {
 
-                        Write-Verbose "'$($File.FullName)' already has timestamp $($ThisUpdate.ToString('u'))."
+                        Write-AdcsToolsLog -Log $Log -Message "'$($File.FullName)' already has timestamp $($ThisUpdate.ToString('u'))."
                         $Result.Result = 'Unchanged'
 
                     }
@@ -607,13 +638,14 @@ Function Update-CrlDateTimeStamp {
 
                         $File.LastWriteTimeUtc = $ThisUpdate
                         $File.CreationTimeUtc = $ThisUpdate
-                        Write-Verbose "'$($File.FullName)' timestamp set to $($ThisUpdate.ToString('u'))."
+                        Write-AdcsToolsLog -Log $Log -Message "'$($File.FullName)' timestamp changed from $($Result.PreviousLastWriteTimeUtc.ToString('u')) to $($ThisUpdate.ToString('u'))."
                         $Result.Result = 'Updated'
 
                     }
 
                     Else {
 
+                        Write-AdcsToolsLog -Log $Log -Message "'$($File.FullName)' timestamp would be set to $($ThisUpdate.ToString('u')) (skipped)."
                         $Result.Result = 'Skipped'
 
                     }
@@ -634,7 +666,7 @@ Function Update-CrlDateTimeStamp {
 
                     }
 
-                    Write-Verbose "'$($File.FullName)' is in use. Retrying in $RetryDelaySeconds seconds (attempt $Attempt of $RetryCount)."
+                    Write-AdcsToolsLog -Log $Log -Message "'$($File.FullName)' is in use. Retrying in $RetryDelaySeconds seconds (attempt $Attempt of $RetryCount)."
                     Start-Sleep -Seconds $RetryDelaySeconds
 
                 }
@@ -658,7 +690,9 @@ Function Update-CrlDateTimeStamp {
 
     Catch {
 
-        Write-CrlTimestampEvent -EntryType Error -EventId $EventIdFailed -Message "CRL timestamp update failed.`r`n`r`n$($_.Exception.Message)"
+        $FailureMessage = $_.Exception.Message
+        Write-AdcsToolsLog -Log $Log -Message "CRL timestamp update failed. $FailureMessage" -Level ERROR
+        Write-CrlTimestampEvent -EntryType Error -EventId $EventIdFailed -Message "CRL timestamp update failed.`r`n`r`n$FailureMessage"
         Throw
 
     }
@@ -696,6 +730,8 @@ Function Update-CrlDateTimeStamp {
 
     }
 
+    Write-AdcsToolsLog -Log $Log -Message ($Summary -join [System.Environment]::NewLine)
+
     If ($Failed.Count -gt 0 -or $Issues.Count -gt 0) {
 
         Write-CrlTimestampEvent -EntryType Warning -EventId $EventIdCompletedWithWarnings -Message ($Summary -join "`r`n")
@@ -708,13 +744,15 @@ Function Update-CrlDateTimeStamp {
 
     }
 
+    Write-AdcsToolsLog -Log $Log -Message 'Update-CrlDateTimeStamp finished.'
+
 }
 
 # SIG # Begin signature block
-# MIIk6wYJKoZIhvcNAQcCoIIk3DCCJNgCAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MIIk7AYJKoZIhvcNAQcCoIIk3TCCJNkCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCC13jiRAEsQJo2P
-# /V2tpsSApOqJdjuBccwORammya1wuqCCH6YwggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCB7EkLbz/LUnB6M
+# givumHQDRDfUH5+o2MDqnPcgE7sczaCCH6YwggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -846,25 +884,25 @@ Function Update-CrlDateTimeStamp {
 # nJll38F0cuJG7uEBYTptMSbhdhGQDpOXgpIUsWTjd6xpR6oaQf/DJbg3s6KCLPAl
 # Z66RzIg9sC+NJpud/v4+7RWsWCiKi9EOLLHfMR2ZyJ/+xhCx9yHbxtl5TPau1j/1
 # MIDpMPx0LckTetiSuEtQvLsNz3Qbp7wGWqbIiOWCnb5WqxL3/BAPvIXKUjPSxyZs
-# q8WhbaM2tszWkPZPubdcMIIG7TCCBNWgAwIBAgIQCoDvGEuN8QWC0cR2p5V0aDAN
+# q8WhbaM2tszWkPZPubdcMIIG7TCCBNWgAwIBAgIQCE/cM09+RU7bww+P+ZIYNTAN
 # BgkqhkiG9w0BAQsFADBpMQswCQYDVQQGEwJVUzEXMBUGA1UEChMORGlnaUNlcnQs
 # IEluYy4xQTA/BgNVBAMTOERpZ2lDZXJ0IFRydXN0ZWQgRzQgVGltZVN0YW1waW5n
-# IFJTQTQwOTYgU0hBMjU2IDIwMjUgQ0ExMB4XDTI1MDYwNDAwMDAwMFoXDTM2MDkw
-# MzIzNTk1OVowYzELMAkGA1UEBhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMu
+# IFJTQTQwOTYgU0hBMjU2IDIwMjUgQ0ExMB4XDTI2MDgwNTAwMDAwMFoXDTM3MTEw
+# NDIzNTk1OVowYzELMAkGA1UEBhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMu
 # MTswOQYDVQQDEzJEaWdpQ2VydCBTSEEyNTYgUlNBNDA5NiBUaW1lc3RhbXAgUmVz
-# cG9uZGVyIDIwMjUgMTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBANBG
-# rC0Sxp7Q6q5gVrMrV7pvUf+GcAoB38o3zBlCMGMyqJnfFNZx+wvA69HFTBdwbHwB
-# SOeLpvPnZ8ZN+vo8dE2/pPvOx/Vj8TchTySA2R4QKpVD7dvNZh6wW2R6kSu9RJt/
-# 4QhguSssp3qome7MrxVyfQO9sMx6ZAWjFDYOzDi8SOhPUWlLnh00Cll8pjrUcCV3
-# K3E0zz09ldQ//nBZZREr4h/GI6Dxb2UoyrN0ijtUDVHRXdmncOOMA3CoB/iUSROU
-# INDT98oksouTMYFOnHoRh6+86Ltc5zjPKHW5KqCvpSduSwhwUmotuQhcg9tw2YD3
-# w6ySSSu+3qU8DD+nigNJFmt6LAHvH3KSuNLoZLc1Hf2JNMVL4Q1OpbybpMe46Yce
-# NA0LfNsnqcnpJeItK/DhKbPxTTuGoX7wJNdoRORVbPR1VVnDuSeHVZlc4seAO+6d
-# 2sC26/PQPdP51ho1zBp+xUIZkpSFA8vWdoUoHLWnqWU3dCCyFG1roSrgHjSHlq8x
-# ymLnjCbSLZ49kPmk8iyyizNDIXj//cOgrY7rlRyTlaCCfw7aSUROwnu7zER6EaJ+
-# AliL7ojTdS5PWPsWeupWs7NpChUk555K096V1hE0yZIXe+giAwW00aHzrDchIc2b
-# Qhpp0IoKRR7YufAkprxMiXAJQ1XCmnCfgPf8+3mnAgMBAAGjggGVMIIBkTAMBgNV
-# HRMBAf8EAjAAMB0GA1UdDgQWBBTkO/zyMe39/dfzkXFjGVBDz2GM6DAfBgNVHSME
+# cG9uZGVyIDIwMjYgMTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBALZ7
+# pvLJ/s1K+NSbTGWz/TjGMPh8CQ6RucZCLv5anHzWJjF/NWJrFIhy24fcpKXlgRik
+# y4WAawDfU3YP0BMxt9l3Dm5oCG5Z69AqEN1kgHg2epx+l+lZBcmJCcN0ASURML5u
+# FIS80sZsDwO3BSkUxDjLJhBI+qiZP3aixAC/qEGLjsBNlLol9VZ7pfGEXiMlneJI
+# C5/YKuizVzNFKZZEeoy/0B8Zm+nzKBgSWG52lCO1w+nCg6XpCtklTJXeIg283hw7
+# TmmsZXR+SMbjbrEOvZ3fP2VxIgeR28Y90ZStd3F9VuA5RVynb/whITPAo9b75Zr4
+# Ta6Mj3URm26QZYMn/FnbuTegcoRcFEZ9FOqM5T6MTdtr/n74lIT/ug0eeOzmZ6QT
+# Fg33otX+bFRsIolvykE1jive4PuESaT8zzVeFWDAMDtozNgLctkGD1ZjkEyZtJrL
+# l5ya0m5doH/ScpaZCZVl6pNUOCybMc/kxC6EAmSJY24L0yYKD1Nkddsnb/ItVKi/
+# 2nXpQNMu1PT5prW83vV8d67WowuUs0HdY4H8AMLGvdL/WHEj3ZnqMqAQQP9u3Ai9
+# t+5eQ02GDwy0ODjdzi0xlp70W+ow63/0++YDEX1M0iwgUHwbrJvfpklkZQvw3+kv
+# 3vUPItdwroczk9icflf55W1zOEKAcJVAIXpcMCU9AgMBAAGjggGVMIIBkTAMBgNV
+# HRMBAf8EAjAAMB0GA1UdDgQWBBQUyWOKMC7USvtulPPm40B+9ezN4jAfBgNVHSME
 # GDAWgBTvb1NK6eQGfHrK4pBW9i/USezLTjAOBgNVHQ8BAf8EBAMCB4AwFgYDVR0l
 # AQH/BAwwCgYIKwYBBQUHAwgwgZUGCCsGAQUFBwEBBIGIMIGFMCQGCCsGAQUFBzAB
 # hhhodHRwOi8vb2NzcC5kaWdpY2VydC5jb20wXQYIKwYBBQUHMAKGUWh0dHA6Ly9j
@@ -872,40 +910,40 @@ Function Update-CrlDateTimeStamp {
 # Z1JTQTQwOTZTSEEyNTYyMDI1Q0ExLmNydDBfBgNVHR8EWDBWMFSgUqBQhk5odHRw
 # Oi8vY3JsMy5kaWdpY2VydC5jb20vRGlnaUNlcnRUcnVzdGVkRzRUaW1lU3RhbXBp
 # bmdSU0E0MDk2U0hBMjU2MjAyNUNBMS5jcmwwIAYDVR0gBBkwFzAIBgZngQwBBAIw
-# CwYJYIZIAYb9bAcBMA0GCSqGSIb3DQEBCwUAA4ICAQBlKq3xHCcEua5gQezRCESe
-# Y0ByIfjk9iJP2zWLpQq1b4URGnwWBdEZD9gBq9fNaNmFj6Eh8/YmRDfxT7C0k8FU
-# FqNh+tshgb4O6Lgjg8K8elC4+oWCqnU/ML9lFfim8/9yJmZSe2F8AQ/UdKFOtj7Y
-# MTmqPO9mzskgiC3QYIUP2S3HQvHG1FDu+WUqW4daIqToXFE/JQ/EABgfZXLWU0zi
-# TN6R3ygQBHMUBaB5bdrPbF6MRYs03h4obEMnxYOX8VBRKe1uNnzQVTeLni2nHkX/
-# QqvXnNb+YkDFkxUGtMTaiLR9wjxUxu2hECZpqyU1d0IbX6Wq8/gVutDojBIFeRlq
-# AcuEVT0cKsb+zJNEsuEB7O7/cuvTQasnM9AWcIQfVjnzrvwiCZ85EE8LUkqRhoS3
-# Y50OHgaY7T/lwd6UArb+BOVAkg2oOvol/DJgddJ35XTxfUlQ+8Hggt8l2Yv7roan
-# cJIFcbojBcxlRcGG0LIhp6GvReQGgMgYxQbV1S3CrWqZzBt1R9xJgKf47CdxVRd/
-# ndUlQ05oxYy2zRWVFjF7mcr4C34Mj3ocCVccAvlKV9jEnstrniLvUxxVZE/rptb7
-# IRE2lskKPIJgbaP5t2nGj/ULLi49xTcBZU8atufk+EMF/cWuiC7POGT75qaL6vdC
-# vHlshtjdNXOCIUjsarfNZzGCBJswggSXAgEBMH0waTELMAkGA1UEBhMCVVMxFzAV
+# CwYJYIZIAYb9bAcBMA0GCSqGSIb3DQEBCwUAA4ICAQCNxTphHp1SCt+ZrAmAfn0o
+# QLFr0mLywSLaDXQIENoyKqxrFbJblzCVP/pkXmwXOdrOpWygLzlT12os5ipDCy35
+# RBCg2UMeApEtrfGhz45F4Wt4WGdNdIbRWt3YTYJmpR+b7lr4d7Uwn+H600u4D7Rn
+# OGf8Wj4UNgAdZkfHhHv1mx9EVh71SJelcEN/oORSjXzdjfw1iZH9d8Nh/thn6hH2
+# 3d+VsPAr6GAYyzSA02nXD1nYLI7Ijmiv+xLCiYC41DSFYL3GhTiy0PxpawPtGRya
+# BVGzq+UiTfM8pD7KVyF5aQyWP4KhVGUUTnmm/RlYJoW3TiXA/+t0YcT2oRVBm3JE
+# TjajHug2AL+v5jhtKVnd3D0rbHXEu27o+Q8p4sEWPMqKDB+qbceb6T/6WcwTwXmQ
+# 9lOCLLYcsQeSWmvKqzpAec9etE14jOQAzLKWdE3w/TCaKtLRaRT7LCkRYVnhA2D7
+# 3FLje1O5b3HR5eHs0NzU/+xX7NbEdcofy0W3Wdwd1XOqtlpg/JgwtKfZM5dqO94l
+# bUveOiJBI+xZEbGRsMNbXmMREUTgu+Oca7Y73MPWcslIx2VhkSKSXjDbD6rgg39H
+# 5Mh7QfieAIjWagkJNt68Yfim6cjEzVSiLSeZfdkr5dtFPTW6jATlWJdYeeDRGCya
+# tf8R1hSjzSvdN8yWQPT9gzGCBJwwggSYAgEBMH0waTELMAkGA1UEBhMCVVMxFzAV
 # BgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2VydCBUcnVzdGVk
 # IEc0IENvZGUgU2lnbmluZyBSU0E0MDk2IFNIQTM4NCAyMDIxIENBMQIQDsYrSCrm
 # UJuvTRscProh/zANBglghkgBZQMEAgEFAKCBhDAYBgorBgEEAYI3AgEMMQowCKAC
 # gAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwGCisGAQQBgjcCAQsx
-# DjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDnA0uxeiJLam2LCrxjjphS
-# s734GViwizNrJieCctJZ6TALBgcqhkjOPQIBBQAERjBEAiBb8wi0ccyKiwLj8V8J
-# Fg+x5o0AP3S80zwa6GyCgOw1lQIgGMyGxq7KPeyrMCNPFzGzAn2OPFFhnEMZRdLT
-# o5K+OkmhggMmMIIDIgYJKoZIhvcNAQkGMYIDEzCCAw8CAQEwfTBpMQswCQYDVQQG
-# EwJVUzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNVBAMTOERpZ2lDZXJ0
-# IFRydXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYgU0hBMjU2IDIwMjUgQ0Ex
-# AhAKgO8YS43xBYLRxHanlXRoMA0GCWCGSAFlAwQCAQUAoGkwGAYJKoZIhvcNAQkD
-# MQsGCSqGSIb3DQEHATAcBgkqhkiG9w0BCQUxDxcNMjYwOTAyMjMyMjA1WjAvBgkq
-# hkiG9w0BCQQxIgQgqj8kCV1ieHVxG7SXRZJumjhO7NuXdtNdc93Sr5V7Yl8wDQYJ
-# KoZIhvcNAQEBBQAEggIAV+hEhOZXHYdirIpBn25h56hP9mRG16904fAsWi2jFImX
-# qWS0T8QmleNAG022dttptRgRbw6J9aAgO9s4p1WwDvuEjfGeX1ldrBJbJcyD5HnG
-# Ouse6oDOSnzWmj++FUiMHAU114z9e2rL39wnxLaAn+/nzztr+60Lk5mywhmbuFUe
-# OHI4pTuQRqQpF49siiBCYrhXDH+xnJ92XWeZFThwxWUlBoecDu4qK3HJ2AamAmfF
-# /QtPFh+jakZingBoxozzk0vi5E90PNF+bsOS7bVNhp5wYXsBi2mnIi6OBCm3LmU+
-# /WatuaVMOaS4IBYfglhXbusgqTh0VdEJLhAvUJRe3Ab0yBZ6Gywt6aYP1Kd1XNIi
-# //5D/Xg8B1R7thAOz4pqHcziuIN14788OJKNMaMwgCoOWweq2lxdnlKdVg34ER4S
-# H+/pbGLj89Gmt5jjmUTuRKRRYM2g4lw7DhsuqCzxu+ML1LrLgGi1wV3GEpWlyn1+
-# 26jujxFMZIOkqGLnILneiZ3WZ9Ab9j1HSNWvRBWfPHQSUwF+FI7av9RNfQo6LCt+
-# +XbJmLYbVSvp1AEIgEfHXqsFWxqRbRVcv3h8fXYv4FgwSIH6Fkv3mRRqp9tjY5co
-# dJohh5C8iTFM1ZdkAZr2w6Hl7HwsMo8guZ/SR5Tc3dGrpGx1vm8xAhvj2yhLinU=
+# DjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBi+Ydx6iOb2Up8FSQSdtHb
+# Mb0j8aZ7cPUpHmJRM37MjDALBgcqhkjOPQIBBQAERzBFAiBfGb5cWmjnsXDYDZwg
+# ui59XHscidn08gtqR7calS5ftwIhAKc2UuqtCsIL8tkhfYlHPJD4VvzSiKup/WSW
+# 4tkomvmdoYIDJjCCAyIGCSqGSIb3DQEJBjGCAxMwggMPAgEBMH0waTELMAkGA1UE
+# BhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2Vy
+# dCBUcnVzdGVkIEc0IFRpbWVTdGFtcGluZyBSU0E0MDk2IFNIQTI1NiAyMDI1IENB
+# MQIQCE/cM09+RU7bww+P+ZIYNTANBglghkgBZQMEAgEFAKBpMBgGCSqGSIb3DQEJ
+# AzELBgkqhkiG9w0BBwEwHAYJKoZIhvcNAQkFMQ8XDTI2MTIyMTE2MDIzOFowLwYJ
+# KoZIhvcNAQkEMSIEIJaHKVnf6mNR/1hzMpZYy2lT4wovgRP05ySIlFwaU6jqMA0G
+# CSqGSIb3DQEBAQUABIICAEiSBNDNVTkF5JMmrLnEDi8UTYkC7m+mqjcndjSyV8uG
+# Qap8fT1gWdGvtxVY8PUooJdQBLCVIlDCZ3S62duPhj6ILlWA+djFqbSwbIwa/1bT
+# 9qw+ik/VvLickfEiUyQDNXIoziSJkGwUDsrwgGD9rxAn+RPSU3+bfS1kbDyr1w6h
+# ANmesOcBm5MGF2ALRS/pzZVh4O+wjMTySTwsir+Q9Zaym07HeDoxZ+/Jx6lIXTaz
+# UtvrG90Xntr5HhRX6kpibncg6QgMe4uNgyuJ0Ui4T30NR1Pcyo9L/KZiybCETE5k
+# t1ROmvihEPQPLsIGij73zCWMm8Px/FQWOBHuHIBdA7YxLq+pLOMwJ0eLikuMENxu
+# noOKTmL4KCl2HDatcCMWSsQDkzT3VgeHft0CwYm0ZUZPOiLcm7gFjqIhVYvyUGrR
+# mp8X4ALi3hLvlIPWJ+z9QEO6phEbYKGbQCeE89Mekxx/KwEcseCMw5w+k4nGYcQm
+# QF5DLV+2Mu9P+UyMRg/kGeufp5q5/NfE7eDl0NbDB7CFC0gYWB7gupXyTrnr/uzT
+# y/+TGRIRhwfHVEcdLKqPUokNnrBiUIGt/8GXpswHEOoeb9GRfiuQ8M1yXXIOe9Ci
+# WLgbJcLohVAJ6uNKmd6iwsjpkgrAmDZYbzERRpo/LwsO6uXQOmnnFRrZTIyM9psh
 # SIG # End signature block
